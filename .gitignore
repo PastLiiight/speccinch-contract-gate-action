@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.sarif.json
+_ci_base/
+_ci_break/
+_ci_compat/

@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate action.yml Marketplace metadata
+        shell: python
+        run: |
+          import pathlib, re
+          txt = pathlib.Path("action.yml").read_text(encoding="utf-8")
+          m_desc = re.search(r'^description:\s*"([^"]+)"', txt, re.M)
+          assert m_desc and len(m_desc.group(1)) <= 125
+          assert 'using: "composite"' in txt
+          assert 'icon: "git-pull-request"' in txt and 'color: "green"' in txt
+          print("ACTION_YML_OK")
+      - name: Create base, breaking-head, and compatible-head fixtures
+        shell: python
+        run: |
+          import pathlib
+          for d in ("_ci_base", "_ci_break", "_ci_compat"):
+              p = pathlib.Path(d)
+              for sub in ("api", "proto", "graphql", "src/contracts"):
+                  (p / sub).mkdir(parents=True, exist_ok=True)
+          (pathlib.Path("_ci_base/api/openapi.yaml")).write_text(
+              "openapi: 3.0.3\nsecurity:\n  - bearerAuth: []\npaths:\n  /v1/orders:\n    get:\n      summary: List\n  /v1/invoices:\n    delete:\n      summary: Delete\ncomponents:\n  schemas:\n    Order:\n      required:\n        - id\n      properties:\n        id:\n          type: string\n        amount:\n          type: integer\n",
+              encoding="utf-8",
+          )
+          (pathlib.Path("_ci_base/proto/billing.proto")).write_text(
+              "syntax = \"proto3\";\nmessage Charge { string id = 1; int64 amount = 2; string legacy = 3; }\n",
+              encoding="utf-8",
+          )
+          (pathlib.Path("_ci_base/graphql/schema.graphqls")).write_text("type Query { order(id: ID!, cur: String): Order! }\n", encoding="utf-8")
+          (pathlib.Path("_ci_base/src/contracts/billing.dto.ts")).write_text("export interface Ref { id: string; note?: string; }\n", encoding="utf-8")
+
+          (pathlib.Path("_ci_break/api/openapi.yaml")).write_text(
+              "openapi: 3.0.3\npaths:\n  /v1/orders:\n    get:\n      summary: List\ncomponents:\n  schemas:\n    Order:\n      required:\n        - id\n        - region\n      properties:\n        id:\n          type: string\n        amount:\n          type: string\n",
+              encoding="utf-8",
+          )
+          (pathlib.Path("_ci_break/proto/billing.proto")).write_text(
+              "syntax = \"proto3\";\nmessage Charge { string id = 1; string amount = 4; }\n",
+              encoding="utf-8",
+          )
+          (pathlib.Path("_ci_break/graphql/schema.graphqls")).write_text("type Query { order(id: ID!, cur: String!): Order }\n", encoding="utf-8")
+          (pathlib.Path("_ci_break/src/contracts/billing.dto.ts")).write_text("export interface Ref { note: string; }\n", encoding="utf-8")
+
+          (pathlib.Path("_ci_compat/api/openapi.yaml")).write_text(
+              "openapi: 3.0.3\nsecurity:\n  - bearerAuth: []\npaths:\n  /v1/orders:\n    get:\n      summary: List\n  /v1/invoices:\n    delete:\n      summary: Delete\ncomponents:\n  schemas:\n    Order:\n      required:\n        - id\n      properties:\n        id:\n          type: string\n        amount:\n          type: integer\n        memo:\n          type: string\n",
+              encoding="utf-8",
+          )
+          (pathlib.Path("_ci_compat/proto/billing.proto")).write_text(
+              "syntax = \"proto3\";\nmessage Charge { reserved 3; string id = 1; int64 amount = 2; string region = 4; }\n",
+              encoding="utf-8",
+          )
+          (pathlib.Path("_ci_compat/graphql/schema.graphqls")).write_text("type Query { order(id: ID!, cur: String, region: String): Order! }\n", encoding="utf-8")
+          (pathlib.Path("_ci_compat/src/contracts/billing.dto.ts")).write_text("export interface Ref { id: string; note?: string; tag?: string; }\n", encoding="utf-8")
+      - name: Run Action on breaking diff (expect BLOCK + MAJOR)
+        id: break_run
+        uses: ./
+        with:
+          mode: compare
+          base-dir: _ci_base
+          path: _ci_break
+          sarif-file: _ci_break.sarif.json
+          fail-on-critical: "false"
+      - name: Assert breaking SARIF, SemVer MAJOR, and blocking exit
+        shell: python
+        env:
+          VERDICT: ${{ steps.break_run.outputs.verdict }}
+          BUMP: ${{ steps.break_run.outputs.recommended-bump }}
+        run: |
+          import json, os, pathlib, subprocess, sys
+          assert os.environ["VERDICT"] == "BLOCK"
+          assert os.environ["BUMP"] == "MAJOR"
+          rules = {r["ruleId"] for r in json.loads(pathlib.Path("_ci_break.sarif.json").read_text(encoding="utf-8"))["runs"][0]["results"]}
+          expected = {
+              "SC-OAPI-PATH-REMOVED",
+              "SC-OAPI-AUTH-DROPPED",
+              "SC-OAPI-REQ-ADDED",
+              "SC-OAPI-TYPE-CHANGED",
+              "SC-PROTO-FIELD-REMOVED",
+              "SC-PROTO-TAG-CHANGED",
+              "SC-PROTO-TYPE-CHANGED",
+              "SC-GQL-TYPE-CHANGED",
+              "SC-GQL-ARG-REQUIRED",
+              "SC-TS-DTO-BREAK",
+          }
+          assert expected <= rules, f"Missing: {expected - rules}"
+          env = dict(os.environ)
+          env.update({"SC_MODE": "compare", "SC_BASE_DIR": "_ci_base", "SC_PATH": "_ci_break", "SC_FAIL_ON_CRITICAL": "true", "SC_SARIF_FILE": "_ci_block.sarif.json"})
+          proc = subprocess.run([sys.executable, "src/gate.py"], env=env, capture_output=True, text=True)
+          assert proc.returncode == 1
+          print("BREAKING_RED_OK", len(rules))
+      - name: Run Action on compatible additive diff (expect PASS + PATCH)
+        id: compat_run
+        uses: ./
+        with:
+          mode: compare
+          base-dir: _ci_base
+          path: _ci_compat
+          sarif-file: _ci_compat.sarif.json
+          fail-on-critical: "true"
+      - name: Assert compatible PASS verdict
+        shell: python
+        env:
+          VERDICT: ${{ steps.compat_run.outputs.verdict }}
+          BUMP: ${{ steps.compat_run.outputs.recommended-bump }}
+          CNT: ${{ steps.compat_run.outputs.findings-count }}
+        run: |
+          import os
+          assert os.environ["VERDICT"] == "PASS" and os.environ["BUMP"] == "PATCH" and int(os.environ["CNT"]) == 0
+          print("COMPAT_GREEN_OK")

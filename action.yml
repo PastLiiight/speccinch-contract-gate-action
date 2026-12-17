@@ -1,0 +1,72 @@
+name: "SpecCinch Multi-Protocol API Contract Gate"
+author: "Past Light"
+description: "100% offline OpenAPI 3, Protobuf, GraphQL, AsyncAPI & TS DTO breaking-change gate with SemVer bump & SARIF 2.1.0."
+
+branding:
+  icon: "git-pull-request"
+  color: "green"
+
+inputs:
+  mode:
+    description: "Scan mode: diff (true git base-vs-head structural comparison) or compare (compare base-dir vs head-dir)."
+    required: false
+    default: "diff"
+  path:
+    description: "Subdirectory filter (for diff mode) or head directory (for compare mode)."
+    required: false
+    default: "."
+  base-dir:
+    description: "Base directory for compare mode (optional, ignored in diff mode)."
+    required: false
+    default: ""
+  base-ref:
+    description: "Base git ref for diff mode. Defaults to GITHUB_BASE_REF, origin/main, or HEAD~1."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Output path for SARIF 2.1.0 report."
+    required: false
+    default: "speccinch.sarif.json"
+  fail-on-critical:
+    description: "Fail the workflow step when CRITICAL breaking changes are detected (true or false)."
+    required: false
+    default: "true"
+  write-summary:
+    description: "Write a clean Markdown Blast-Radius report to GITHUB_STEP_SUMMARY (true or false)."
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "Audit verdict: PASS, WARN, or BLOCK."
+    value: ${{ steps.audit.outputs.verdict }}
+  recommended-bump:
+    description: "Recommended SemVer bump: MAJOR, MINOR, or PATCH."
+    value: ${{ steps.audit.outputs.recommended-bump }}
+  findings-count:
+    description: "Total active contract findings."
+    value: ${{ steps.audit.outputs.findings-count }}
+  critical-count:
+    description: "Number of CRITICAL breaking changes."
+    value: ${{ steps.audit.outputs.critical-count }}
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 file."
+    value: ${{ steps.audit.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: audit
+      shell: python
+      env:
+        SC_MODE: ${{ inputs.mode }}
+        SC_PATH: ${{ inputs.path }}
+        SC_BASE_DIR: ${{ inputs.base-dir }}
+        SC_BASE_REF: ${{ inputs.base-ref }}
+        SC_SARIF_FILE: ${{ inputs.sarif-file }}
+        SC_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
+        SC_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        import os, runpy
+        script = os.path.join(os.environ["GITHUB_ACTION_PATH"], "src", "gate.py")
+        runpy.run_path(script, run_name="__main__")
